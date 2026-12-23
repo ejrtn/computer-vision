@@ -1,0 +1,13 @@
+# 데이터, 가중치, 받은 결과 묶음은 크기가 커서 저장소에 넣지 않음
+data
+*.pth
+*.zip
+xray/checkpoints/
+xray/archive/
+# 웹에서 올린 사진 기록
+xray/uploads/
+# 로컬 환경, 캐시
+.vscode/
+.venv/
+__pycache__/
+scratch

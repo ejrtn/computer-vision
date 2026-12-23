@@ -5,7 +5,7 @@
 CNN을 쓴다. 다른 병원(NIH) test에서도 ViT보다 높았다 (평균 AUROC +0.008, 기흉 +0.025).
 연구·포트폴리오용 데모이며 진단에 쓰면 안 된다.
 
-실행 (image/xray 폴더에서)
+실행 (xray 폴더에서)
   python -m uvicorn api.main:app --port 8001
 
 환경 변수 (모두 선택)

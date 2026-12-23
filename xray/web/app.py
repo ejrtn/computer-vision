@@ -1,7 +1,7 @@
 """흉부 X-ray 웹 (FastAPI). 페이지 1개만 보여주고, 예측은 브라우저가 모델 서버(api/)를 직접 호출한다.
 모델·데이터를 전혀 불러오지 않으므로 모델 서버와 따로 띄우고 따로 고칠 수 있다.
 
-실행 (image/xray 폴더에서, 모델 서버를 먼저 띄운 뒤)
+실행 (xray 폴더에서, 모델 서버를 먼저 띄운 뒤)
   python -m uvicorn web.app:app --port 8000
   → http://localhost:8000
 
