@@ -19,12 +19,19 @@ test 세트(NIH 공식 test, CheXpert)는 여기서 전혀 보지 않는다 → 
 seed 반복 (학습 무작위성만 바꾸고 검증 분할은 seed 42와 같게)
   python train.py --model convnext_tiny --seed 43 --split-seed 42   → chexpert_convnext_tiny_f1_s43
 
+학습 방법 바꾸기 (기본값은 모두 꺼짐 → 기존 실행과 같은 학습)
+  --drop-path 0.2   stochastic depth. CNN이 5 epoch 뒤 과적합한 것을 줄이려는 용도
+  --ema 0.9995      가중치 이동평균(EMA). 검증·best.pt는 EMA 가중치, EMA 없는 가중치는 best_raw.pt
+  --layer-decay 0.75  ViT 전용. 입력에 가까운 블록일수록 lr을 작게 (사전학습 특징을 덜 흔듦)
+  → 실행 이름에 _dp0.2, _ema, _ld0.75, _e12(epoch 수가 8이 아닐 때)가 붙는다
+
 나눠서 학습 (Kaggle 세션 12시간 제한)
   매 epoch 끝, 그리고 --time-limit-hours가 지난 순간(epoch 중간이라도) last.pt를 저장한다.
   last.pt = 모델 + optimizer + 몇 번째 epoch의 몇 번째 batch까지 했는지.
   다음 세션에서 --resume <이전 last.pt> 로 멈춘 batch부터 이어서 학습한다.
 """
 import argparse
+import copy
 import json
 import math
 import os
@@ -53,6 +60,10 @@ def parse_args():
     ap.add_argument("--img-size", type=int, default=224)
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--freeze-epochs", type=int, default=1)
+    ap.add_argument("--drop-path", type=float, default=0.0, help="stochastic depth 비율 (0 = 끔)")
+    ap.add_argument("--ema", type=float, default=0.0, help="가중치 이동평균 decay (0 = 끔, 예: 0.9995)")
+    ap.add_argument("--layer-decay", type=float, default=1.0,
+                    help="ViT 전용 layer-wise lr decay (1 = 끔, 예: 0.75)")
     ap.add_argument("--no-pretrained", action="store_true",
                     help="ImageNet 가중치 없이 무작위에서 처음부터 학습 (1단계는 자동으로 끔, 실행 이름에 _scratch)")
     ap.add_argument("--bs", type=int, default=64)
@@ -133,6 +144,46 @@ def lr_factor(step, freeze_steps, total_steps, warmup_frac):
     return 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, n - warm)))
 
 
+def vit_layer_id(name, n_blocks):
+    """ViT 파라미터가 몇 번째 층인지: 입력 쪽(패치·위치 임베딩) 0, 블록 i는 i+1, 마지막 norm은 n_blocks+1."""
+    if name.startswith(("cls_token", "pos_embed", "patch_embed", "reg_token")):
+        return 0
+    if name.startswith("blocks."):
+        return int(name.split(".")[1]) + 1
+    return n_blocks + 1
+
+
+def param_groups(model, lr, head_lr, layer_decay=1.0):
+    """몸통은 lr, 헤드는 head_lr. layer_decay < 1이면 (ViT) 몸통을 층별로 나눠 입력 쪽일수록 lr을 줄인다."""
+    head_ids = {id(p) for p in head_parameters(model)}
+    head = [{"params": head_parameters(model), "lr": head_lr, "base_lr": head_lr}]
+    if layer_decay >= 1.0:
+        backbone = [p for p in model.parameters() if id(p) not in head_ids]
+        return [{"params": backbone, "lr": lr, "base_lr": lr}] + head
+    if not hasattr(model, "blocks"):
+        raise SystemExit("--layer-decay는 ViT(blocks가 있는 모델)에만 씁니다.")
+    n = len(model.blocks)
+    layers = {}
+    for name, p in model.named_parameters():
+        if id(p) not in head_ids:
+            layers.setdefault(vit_layer_id(name, n), []).append(p)
+    groups = []
+    for lid in sorted(layers):
+        g_lr = lr * layer_decay ** (n + 1 - lid)
+        groups.append({"params": layers[lid], "lr": g_lr, "base_lr": g_lr})
+    return groups + head
+
+
+@torch.no_grad()
+def ema_update(ema, model, decay):
+    e = [p for p in ema.parameters()]
+    m = [p.detach() for p in model.parameters()]
+    torch._foreach_mul_(e, decay)
+    torch._foreach_add_(e, m, alpha=1 - decay)
+    for eb, mb in zip(ema.buffers(), model.buffers()):
+        eb.copy_(mb)
+
+
 def main():
     t_start = time.time()
     args = parse_args()
@@ -158,6 +209,14 @@ def main():
 
     # f = 헤드만 학습하는 epoch 수 → FT(f0) / LP-FT(f1) / LP(f=epochs) 결과가 서로 덮어쓰지 않게
     tag = "scratch" if args.no_pretrained else f"f{args.freeze_epochs}"
+    if getattr(args, "drop_path", 0):
+        tag += f"_dp{args.drop_path:g}"
+    if getattr(args, "ema", 0):
+        tag += "_ema"
+    if getattr(args, "layer_decay", 1.0) < 1.0:
+        tag += f"_ld{args.layer_decay:g}"
+    if not args.no_pretrained and args.epochs != 8:
+        tag += f"_e{args.epochs}"
     run = args.run_name or f"{args.train_set}_{args.model}_{tag}_s{args.seed}"
     out = os.path.join(args.out_dir, run)
     os.makedirs(out, exist_ok=True)
@@ -183,11 +242,14 @@ def main():
 
     # ---- 모델 ----
     model, full_name = build_model(args.model, len(labels), args.img_size,
-                                   pretrained=not args.no_pretrained)
+                                   pretrained=not args.no_pretrained,
+                                   drop_path=getattr(args, "drop_path", 0.0))
     model = model.to(device).to(memory_format=torch.channels_last)
     n_params = sum(p.numel() for p in model.parameters())
     init = "무작위(처음부터)" if args.no_pretrained else "ImageNet 사전학습"
-    print(f"[model] {full_name}  params {n_params / 1e6:.1f}M  시작 가중치: {init}")
+    print(f"[model] {full_name}  params {n_params / 1e6:.1f}M  시작 가중치: {init}  "
+          f"drop_path {getattr(args, 'drop_path', 0.0)}  ema {getattr(args, 'ema', 0.0)}  "
+          f"layer_decay {getattr(args, 'layer_decay', 1.0)}")
 
     if not args.no_preload:
         data.preload(tr_df["npy"].iloc[0])  # train과 val은 같은 파일
@@ -207,12 +269,13 @@ def main():
         neg = np.sum(~np.isnan(y), 0) - pos
         pos_weight = torch.tensor(np.log1p(neg / np.maximum(pos, 1)), device=device)
 
-    head_ids = {id(p) for p in head_parameters(model)}
-    backbone = [p for p in model.parameters() if id(p) not in head_ids]
-    opt = torch.optim.AdamW([
-        {"params": backbone, "lr": args.lr, "base_lr": args.lr},
-        {"params": head_parameters(model), "lr": args.head_lr, "base_lr": args.head_lr},
-    ], weight_decay=args.wd)
+    opt = torch.optim.AdamW(param_groups(model, args.lr, args.head_lr, getattr(args, "layer_decay", 1.0)),
+                            weight_decay=args.wd)
+    ema = None
+    if getattr(args, "ema", 0):
+        ema = copy.deepcopy(model).eval()
+        for p in ema.parameters():
+            p.requires_grad_(False)
     scaler = torch.amp.GradScaler(enabled=amp)
 
     steps_per_epoch = len(tr_df) // args.bs
@@ -222,12 +285,14 @@ def main():
 
     # ---- 학습 상태 (이어서 학습이면 복원) ----
     st = {"epoch": 0, "batch": 0, "step": 0, "best": -1.0, "log": [],
-          "run_loss": 0.0, "train_sec": 0.0}
+          "run_loss": 0.0, "train_sec": 0.0, "best_raw": -1.0, "ema_steps": 0}
     if ck:
         model.load_state_dict(ck["state_dict"])
+        if ema is not None:
+            ema.load_state_dict(ck["ema_state_dict"])
         opt.load_state_dict(ck["optimizer"])
         scaler.load_state_dict(ck["scaler"])
-        st = ck["state"]
+        st = {"best_raw": -1.0, "ema_steps": 0, **ck["state"]}
         del ck
         print(f"[resume] epoch {st['epoch'] + 1}의 batch {st['batch']}/{steps_per_epoch}부터 이어서 학습")
 
@@ -238,6 +303,7 @@ def main():
             "model": full_name, "labels": labels, "img_size": args.img_size,
             "state_dict": model.state_dict(), "optimizer": opt.state_dict(),
             "scaler": scaler.state_dict(), "state": st, "args": vars(args),
+            "ema_state_dict": ema.state_dict() if ema is not None else None,
         }, tmp)
         os.replace(tmp, os.path.join(out, "last.pt"))
 
@@ -273,6 +339,11 @@ def main():
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
+            if ema is not None:
+                # 처음에는 decay를 낮게 시작해 초기 가중치에 묶이지 않게 한다
+                d = min(args.ema, (1 + st["ema_steps"]) / (10 + st["ema_steps"]))
+                ema_update(ema, model, d)
+                st["ema_steps"] += 1
             st["run_loss"] += loss.item()
             st["step"] += 1
             st["batch"] += 1
@@ -295,23 +366,36 @@ def main():
         t_val = time.time()
         Y, P = predict(model, va_loader, device, amp)
         aucs = per_label_auc(Y, P, labels)
-        m = mean_auc(aucs)
+        m = m_raw = mean_auc(aucs)
         rec = {
             "epoch": epoch + 1, "stage": "head_only" if frozen else "full",
             "train_loss": st["run_loss"] / steps_per_epoch, "val_mean_auc": m,
             "val_auc": aucs, "train_sec": round(st["train_sec"], 1),
-            "val_sec": round(time.time() - t_val, 1),
         }
+        if ema is not None:
+            # best.pt는 EMA 가중치 기준. EMA 없는 가중치도 함께 재서 best_raw.pt로 남긴다 (EMA 효과 비교용)
+            _, P_e = predict(ema, va_loader, device, amp)
+            aucs_e = per_label_auc(Y, P_e, labels)
+            m = mean_auc(aucs_e)
+            rec.update(val_mean_auc=m, val_auc=aucs_e, val_mean_auc_raw=m_raw, val_auc_raw=aucs)
+            if m_raw > st["best_raw"]:
+                st["best_raw"] = m_raw
+                torch.save({
+                    "model": full_name, "labels": labels, "img_size": args.img_size,
+                    "state_dict": model.state_dict(), "epoch": epoch + 1,
+                    "val_mean_auc": m_raw, "args": vars(args),
+                }, os.path.join(out, "best_raw.pt"))
+        rec["val_sec"] = round(time.time() - t_val, 1)
         st["log"].append(rec)
         print(f"[ep {epoch + 1}/{args.epochs} {rec['stage']}] loss {rec['train_loss']:.4f} "
-              f"val mAUC {m:.4f}  (학습 {rec['train_sec'] / 60:.0f}분, 검증 {rec['val_sec'] / 60:.0f}분)",
+              f"val mAUC {m:.4f}{f' (EMA 없이 {m_raw:.4f})' if ema is not None else ''}  (학습 {rec['train_sec'] / 60:.0f}분, 검증 {rec['val_sec'] / 60:.0f}분)",
               flush=True)
 
         if m > st["best"]:
             st["best"] = m
             torch.save({
                 "model": full_name, "labels": labels, "img_size": args.img_size,
-                "state_dict": model.state_dict(), "epoch": epoch + 1,
+                "state_dict": (ema if ema is not None else model).state_dict(), "epoch": epoch + 1,
                 "val_mean_auc": m, "args": vars(args),
             }, os.path.join(out, "best.pt"))
 

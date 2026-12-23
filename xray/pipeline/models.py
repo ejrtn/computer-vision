@@ -20,9 +20,12 @@ MODEL_ALIASES = {
 }
 
 
-def build_model(name, num_classes, img_size=224, pretrained=True):
+def build_model(name, num_classes, img_size=224, pretrained=True, drop_path=0.0):
     name = MODEL_ALIASES.get(name, name)
     kwargs = {}
+    if drop_path:
+        # stochastic depth: 학습 중 residual 블록을 확률적으로 건너뛰어 과적합을 줄인다 (깊은 블록일수록 높게)
+        kwargs["drop_path_rate"] = drop_path
     # ViT/Swin은 입력 크기가 사전학습과 다르면 위치 임베딩을 보간해야 한다
     if any(k in name for k in ("vit", "swin", "deit")):
         kwargs["img_size"] = img_size
